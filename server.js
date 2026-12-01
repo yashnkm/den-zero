@@ -44,6 +44,8 @@ for (const pair of (process.env.CITY_FEE_OVERRIDES || '').split(',')) {
    Razorpay — keys live only in .env; the browser gets key_id
    --------------------------------------------------------- */
 const { RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET, RAZORPAY_WEBHOOK_SECRET } = process.env;
+const EKTARVA_WEBHOOK_URL = process.env.EKTARVA_WEBHOOK_URL || ''; // https://www.ektarva.in/api/webhook/razorpay
+const EKTARVA_CALLBACK_URL = process.env.EKTARVA_CALLBACK_URL || ''; // https://www.ektarva.in/api/payment/callback
 const razorpay = RAZORPAY_KEY_ID && RAZORPAY_KEY_SECRET
   ? new Razorpay({ key_id: RAZORPAY_KEY_ID, key_secret: RAZORPAY_KEY_SECRET })
   : null;
@@ -282,6 +284,31 @@ app.post('/api/payment/verify', express.json(), async (req, res) => {
 });
 
 /* ---------------------------------------------------------
+   Hosted checkout for Ektarva. Razorpay only allows Checkout on approved
+   websites, so Ektarva sends the student here to pay, then we send them back.
+   --------------------------------------------------------- */
+app.get('/pay/ektarva', (_req, res) => res.sendFile(path.join(__dirname, 'public', 'pay-ektarva.html')));
+
+app.get('/api/pay/ektarva/order', async (req, res) => {
+  const orderId = String(req.query.order_id || '');
+  if (!razorpay || !EKTARVA_CALLBACK_URL || !/^order_[A-Za-z0-9]{10,30}$/.test(orderId))
+    return res.status(400).json({ error: 'Invalid payment link.' });
+  try {
+    const order = await razorpay.orders.fetch(orderId);
+    if (order.notes?.source !== 'ektarva' || order.status === 'paid')
+      return res.status(400).json({ error: 'This payment link is not valid or was already used.' });
+    res.set('Cache-Control', 'no-store').json({
+      keyId: RAZORPAY_KEY_ID, orderId: order.id, amount: order.amount, currency: order.currency,
+      prefill: { name: order.notes.name || '', email: order.notes.email || '', contact: order.notes.phone || '' },
+      callbackUrl: EKTARVA_CALLBACK_URL,
+    });
+  } catch (err) {
+    console.error('ektarva order fetch failed:', err);
+    res.status(502).json({ error: 'Could not load the payment. Please go back and try again.' });
+  }
+});
+
+/* ---------------------------------------------------------
    POST /api/razorpay/webhook — Razorpay → server, catches closed tabs.
    Signature is over the raw body, so this route parses it itself.
    --------------------------------------------------------- */
@@ -297,6 +324,20 @@ app.post('/api/razorpay/webhook', express.raw({ type: 'application/json', limit:
   const payment = event.payload?.payment?.entity;
 
   try {
+    /* One Razorpay account serves both businesses, so this webhook also receives
+       Ektarva's events. Forward those (same raw body + signature, same secret). */
+    if (payment?.order_id && EKTARVA_WEBHOOK_URL) {
+      const { rowCount } = await pool.query('SELECT 1 FROM registrations WHERE razorpay_order_id = $1', [payment.order_id]);
+      if (!rowCount) {
+        const r = await fetch(EKTARVA_WEBHOOK_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-razorpay-signature': String(sig) },
+          body: req.body,
+        });
+        if (!r.ok) throw new Error(`Ektarva webhook forward failed: ${r.status}`);
+        return res.json({ ok: true, forwarded: true });
+      }
+    }
     if (payment && ['payment.captured', 'payment.authorized', 'order.paid'].includes(event.event)) {
       await settlePayment(payment);
     } else if (payment && event.event === 'payment.failed') {
